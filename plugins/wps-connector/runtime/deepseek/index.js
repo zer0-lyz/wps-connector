@@ -2,7 +2,7 @@ import { createServer, createConnection } from 'node:net';
 import { chmod, lstat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
-import { registerWpsTools } from './wpsTools.js';
+import { registerWpsTools, callBridge, normalizeToolNameForSocket } from './wpsTools.js';
 
 export const name = 'wps-connector-deepseek';
 export const inject = ['typertGateway', 'connection', 'tools'];
@@ -34,8 +34,20 @@ export async function startServer(ctx, path = socketPath()) {
       socket.pause();
       try {
         const request = JSON.parse(data.slice(0, data.indexOf('\n')));
-        if (!['session/list', 'tools/status'].includes(request.method) || Object.keys(request).some((key) => key !== 'method')) throw new Error('Unsupported request');
-        const value = request.method === 'tools/status' ? { names: ctx.tools.definitions().map((tool) => tool.name).filter((name) => name === 'wps_connection_status' || name.startsWith('et_') || name.startsWith('wpp_')) } : await ctx.typertGateway.invoke({ namespace: 'session', method: 'list', args: { _request: {} }, peer: ctx.connection.browserPeer });
+        if (!['session/list', 'tools/status', 'tools/call'].includes(request.method)) throw new Error('Unsupported request');
+        // session/list / tools/status 不收额外字段；tools/call 需要 tool 与 args，单独放行。
+        if (request.method === 'tools/call') {
+          // 接受 dotted（wpp.read_document_text）与 underscore（wpp_read_document_text）两种写法，
+          // bridge 的 /api/deepseek/tool 只认 dotted。
+          const rawTool = String(request.tool || '');
+          if (!rawTool) throw new Error('tools/call requires tool');
+          request.tool = normalizeToolNameForSocket(rawTool);
+          if (request.args && typeof request.args !== 'object') throw new Error('tools/call args must be an object');
+        } else if (Object.keys(request).some((key) => key !== 'method')) throw new Error('Unsupported request');
+        let value;
+        if (request.method === 'tools/status') value = { names: ctx.tools.definitions().map((tool) => tool.name).filter((name) => name === 'wps_connection_status' || name.startsWith('et_') || name.startsWith('wpp_')) };
+        else if (request.method === 'tools/call') value = { tool: request.tool, result: await callBridge('/api/deepseek/tool', { threadId: String(request.threadId || ''), tool: request.tool, input: request.args || {} }) };
+        else value = await ctx.typertGateway.invoke({ namespace: 'session', method: 'list', args: { _request: {} }, peer: ctx.connection.browserPeer });
         socket.end(JSON.stringify({ ok: true, value }) + '\n');
       } catch (error) { socket.end(JSON.stringify({ ok: false, error: { code: error.code || 'DSH_CONNECTOR_ERROR', message: error.message } }) + '\n'); }
     });

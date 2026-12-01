@@ -121,6 +121,36 @@ function agentClient(provider = "codex") {
 function agentProviderList() { return configuredAgentProviders().map(({ id, label, installed, configured, standaloneReady, available, mode, status, description }) => ({ id, label, installed, configured, standaloneReady, available, mode, status, description })); }
 function agentStateKey(session, provider) { return `${normalizeAgentProvider(provider)}::${canonicalDocumentKey(documentKeyFor(session))}`; }
 function savedAgentThread(session, provider) { return agentProviderState.threads[agentStateKey(session, provider)] || null; }
+// 面板按 Agent Tool 选 DeepSeek/ZCode 时只写 agent-provider-state，不回写 session.binding（见 saveProviderBinding）。
+// 因此「这份文档有没有绑定」必须同时认可两层来源，否则面板说「已保存」而工具说「未绑定」。
+// 返回 { binding, source } —— source 为 "project"（旧 session/项目层）| "agent"（agent-provider-state 层）| null。
+function effectiveBindingInfo(session) {
+  if (session?.binding && (hasProjectBinding(session.binding) || session.binding.threadId)) return { binding: session.binding, source: "project" };
+  for (const provider of ["deepseek", "codex", "zcode"]) {
+    const saved = savedAgentThread(session, provider);
+    if (saved && (saved.threadId || hasProjectBinding(saved))) return { binding: { ...saved, agentProvider: saved.agentProvider || provider }, source: "agent" };
+  }
+  return { binding: session?.binding || null, source: null };
+}
+function effectiveBinding(session) { return effectiveBindingInfo(session).binding; }
+function effectiveBindingSource(session) { return effectiveBindingInfo(session).source; }
+// 只取 agent-provider-state 那一层（DeepSeek/ZCode/agent 侧保存的对话绑定），不掺杂旧 project 层。
+function agentLayerBinding(session) {
+  for (const provider of ["deepseek", "codex", "zcode"]) {
+    const saved = savedAgentThread(session, provider);
+    if (saved && (saved.threadId || hasProjectBinding(saved))) return { ...saved, agentProvider: saved.agentProvider || provider };
+  }
+  return null;
+}
+function bindingAgentProvider(session) { return String(effectiveBinding(session)?.agentProvider || ""); }
+// 文案用：把内部 provider id 翻译成用户看得懂的名字，用于报错里点明「是哪一层没绑上」。
+function providerLabel(session) {
+  const provider = bindingAgentProvider(session);
+  if (!provider) return "none";
+  if (provider === "deepseek") return "deepseek (DeepSeek Harness)";
+  if (provider === "zcode") return "zcode";
+  return "codex";
+}
 function runtimeAgentBinding(session, binding, provider) {
   const normalized = normalizeAgentProvider(provider);
   if (normalized === "codex") return binding || null;
@@ -362,23 +392,36 @@ function requestedBinding(input = {}) {
 function projectFallbackEnabled() { return !/^(0|false|no|off)$/i.test(String(process.env.WPS_CONNECTOR_ALLOW_PROJECT_FALLBACK ?? "1").trim()); }
 function threadOnlyBindingRequested(requested) { return Boolean(requested) && Object.keys(requested).length > 0 && Object.keys(requested).every((key) => key === "threadId" || key === "conversationId"); }
 function bindingProjectFallbackMatches(session, requested) {
+  const records = [session.binding, agentLayerBinding(session)].filter(Boolean);
+  return records.some((record) => bindingProjectFallbackMatchesWith(record, requested));
+}
+function bindingProjectFallbackMatchesWith(record, requested) {
+  if (!record || !requested) return false;
   return Boolean(
-    (requested.projectPath && String(requested.projectPath) === String(session.binding?.projectPath || ""))
-    || (requested.projectId && String(requested.projectId) === String(session.binding?.projectId || "")),
+    (requested.projectPath && String(requested.projectPath) === String(record.projectPath || ""))
+    || (requested.projectId && String(requested.projectId) === String(record.projectId || "")),
   );
 }
 function crossThreadSessionAccessAllowed(session, requested, explicitSessionId) {
-  // 跨线程回退（如 ZCode 受信 threadId="zcode" 访问旧 Codex 线程绑定）：
-  // ① 项目级回退——请求带 projectPath/projectId 且与绑定一致；② 显式 sessionId + 仅 threadId 选择器。
+  // 跨线程回退：① 项目级回退——请求带 projectPath/projectId 且与任一层绑定一致；
+  // ② 显式 sessionId + 仅 threadId/conversationId 选择器；③ 显式 sessionId + threadId 命中 agent 层记录（其余选择器只作附加信息，不参与否决）。
   if (!projectFallbackEnabled()) return false;
   if (bindingProjectFallbackMatches(session, requested)) return true;
+  const records = [session?.binding, agentLayerBinding(session)].filter(Boolean);
+  const requestedThread = String(requested?.threadId || requested?.conversationId || "");
+  if (explicitSessionId && requestedThread && records.some((record) => String(record.threadId || record.conversationId || "") === requestedThread)) return true;
   const actualThreadId = String(session?.binding?.threadId || session?.binding?.conversationId || "");
   return Boolean(explicitSessionId && actualThreadId && threadOnlyBindingRequested(requested));
 }
 function bindingMatches(session, requested) {
   if (!requested) return true;
   const deepseek = savedAgentThread(session, "deepseek");
-  if (deepseek?.threadId && requested.threadId === deepseek.threadId && Object.keys(requested).every((key) => key === "threadId")) return true;
+  // DeepSeek 旁路：threadId 命中 agent 层记录即通过。其余选择器（projectPath/projectId/documentKey…）
+  // 只作附加信息，不再参与否决——旧实现要求 requested 只剩 threadId 一个键，导致「传得越规范越失败」。
+  if (deepseek?.threadId && String(requested.threadId || requested.conversationId || "") === String(deepseek.threadId)) return true;
+  // 项目级：agent 层记录（面板按 Agent Tool 保存的那份）同样要能按 projectPath/projectId 命中。
+  const agentLayer = agentLayerBinding(session);
+  if (agentLayer && bindingProjectFallbackMatchesWith(agentLayer, requested)) return true;
   if (!session?.binding) return false;
   if (!hasBindingSelector(requested)) return false;
   const actualThreadId = String(session.binding.threadId || session.binding.conversationId || "");
@@ -469,7 +512,7 @@ function upsertBinding(session, inputBinding) {
   const binding = normalizeBinding(inputBinding);
   if (!binding) return clearBinding(session);
   if (!hasProjectBinding(binding) && !binding.threadId) {
-    throw { code: "BINDING_TARGET_REQUIRED", message: "至少需要选择一个项目，或允许首次发送时创建新的 Codex 对话。", details: { sessionId: session.sessionId } };
+    throw { code: "BINDING_TARGET_REQUIRED", message: "至少需要选择一个项目，或允许首次发送时创建新的对话。", details: { sessionId: session.sessionId } };
   }
   const now = nowIso();
   const previous = findBindingForSession(session);
@@ -489,7 +532,7 @@ function agentBindingForSession(sessionId, { requireThread = false } = {}) {
   if (!session) throw { code: "SESSION_NOT_FOUND", message: `Session not found: ${sessionId}` };
   session.binding = findBindingForSession(session) || session.binding || null;
   if (requireThread && !session.binding?.threadId) {
-    throw { code: "AGENT_THREAD_BINDING_REQUIRED", message: "当前 WPS 文档尚未绑定 Codex 对话。", details: { sessionId, documentName: session.documentName } };
+    throw { code: "AGENT_THREAD_BINDING_REQUIRED", message: "当前 WPS 文档尚未绑定任何对话（agentProvider=" + (bindingAgentProvider(session) || "none") + "）。", details: { sessionId, documentName: session.documentName, agentProvider: bindingAgentProvider(session), effectiveBindingSource: effectiveBindingSource(session) } };
   }
   return { session, binding: session.binding };
 }
@@ -795,7 +838,7 @@ function sessionDocumentFlags(session) {
 }
 function sessionAvailability(session) {
   if (session.status === "online") return { availability: "executable", executable: true, displayStatus: "当前可执行" };
-  if (session.binding) return { availability: "waiting_for_document", executable: false, displayStatus: "等待切回绑定文档" };
+  if (effectiveBinding(session)) return { availability: "waiting_for_document", executable: false, displayStatus: "等待切回绑定文档" };
   return { availability: "offline", executable: false, displayStatus: "离线" };
 }
 function commandPumpStatus(session) {
@@ -809,7 +852,7 @@ function commandPumpStatus(session) {
   if (lastPollMs) return { state: "active", active: true, lastPollAt: session.lastCommandPollAt, pollAgeMs: now - lastPollMs, reason: "" };
   return { state: "unknown", active: null, lastPollAt: null, pollAgeMs: null, reason: "COMMAND_POLL_UNKNOWN" };
 }
-function publicSession(session) { const flags = sessionDocumentFlags(session); return { sessionId: session.sessionId, host: session.host, documentName: session.documentName, documentKey: session.documentKey, documentIdentity: session.documentIdentity || null, status: session.status, ...sessionAvailability(session), registeredAt: session.registeredAt, lastSeenAt: session.lastSeenAt, activeContext: session.activeContext, operationScope: session.operationScope || { mode: "document" }, capabilities: session.capabilities, clientVersion: session.clientVersion || "", clientBuild: session.clientBuild || "", binding: session.binding, commandQueueLength: Array.isArray(session.queue) ? session.queue.length : 0, commandPump: commandPumpStatus(session), ...flags }; }
+function publicSession(session) { const flags = sessionDocumentFlags(session); return { sessionId: session.sessionId, host: session.host, documentName: session.documentName, documentKey: session.documentKey, documentIdentity: session.documentIdentity || null, status: session.status, ...sessionAvailability(session), registeredAt: session.registeredAt, lastSeenAt: session.lastSeenAt, activeContext: session.activeContext, operationScope: session.operationScope || { mode: "document" }, capabilities: session.capabilities, clientVersion: session.clientVersion || "", clientBuild: session.clientBuild || "", binding: session.binding, effectiveBinding: effectiveBinding(session), bindingSource: effectiveBindingSource(session), agentProvider: bindingAgentProvider(session), commandQueueLength: Array.isArray(session.queue) ? session.queue.length : 0, commandPump: commandPumpStatus(session), ...flags }; }
 function sessionSortScore(session, requested) {
   let score = 0;
   if (requested && bindingMatches(session, requested)) score += 1000;
@@ -817,7 +860,7 @@ function sessionSortScore(session, requested) {
   const flags = sessionDocumentFlags(session);
   if (!flags.emptyDocumentPath) score += 20;
   if (!flags.emptyDocumentName) score += 10;
-  if (session.binding) score += 5;
+  if (effectiveBinding(session)) score += 5;
   return score;
 }
 function listSessions(input = {}) {
@@ -831,7 +874,7 @@ function listSessions(input = {}) {
   if (sessionId) items = items.filter((session) => session.sessionId === sessionId);
   if (documentKey) items = items.filter((session) => session.documentKey === documentKey);
   if (onlyOnline || (!includeOffline && !sessionId && !documentKey)) items = items.filter((session) => session.status === "online");
-  if (input.onlyBound) items = items.filter((session) => Boolean(session.binding));
+  if (input.onlyBound) items = items.filter((session) => Boolean(effectiveBinding(session)));
   if (input.host) { const host = normalizeHost(input.host); items = items.filter((session) => String(session.host || "").startsWith(host)); }
   items.sort((a, b) => sessionSortScore(b, requested) - sessionSortScore(a, requested) || Date.parse(b.lastSeenAt || 0) - Date.parse(a.lastSeenAt || 0));
   return items.map(publicSession);
@@ -840,15 +883,21 @@ function selectSession(input = {}, expectedHostPrefix, toolName = "tool") {
   const requested = requestedBinding(input);
   if (input.sessionId) {
     const session = sessions.get(input.sessionId);
-    if (session && !session.binding && !(requested && bindingMatches(session, requested))) {
-      throw { code: "PROJECT_BINDING_REQUIRED", message: "当前 WPS 文档尚未绑定 Codex 项目，不能执行 " + toolName + "。请先在 WPS Connector 面板保存项目绑定。", details: { sessionId: session.sessionId, documentName: session.documentName } };
+    const bound = effectiveBinding(session);
+    // 会话存在且选择器命中即放行；未绑定才拒绝。这里用 effectiveBinding：面板按 Agent Tool 保存的
+    // DeepSeek/ZCode 绑定不会回写 session.binding，若只看 session.binding 就会误判为「未绑定」。
+    if (session && !bound && !(requested && bindingMatches(session, requested))) {
+      throw { code: "PROJECT_BINDING_REQUIRED", message: "当前 WPS 文档尚未绑定任何项目或对话（agentProvider=" + providerLabel(session) + "），不能执行 " + toolName + "。请先在 WPS Connector 面板保存绑定，或在调用参数里带上 projectPath / threadId。", details: { sessionId: session.sessionId, documentName: session.documentName, agentProvider: bindingAgentProvider(session), effectiveBindingSource: effectiveBindingSource(session) } };
     }
-    if (session?.binding && !requested) {
-      throw { code: "SESSION_BINDING_REQUIRED", message: "Session " + session.sessionId + " is bound to a Codex project/thread. Provide matching bindingId, projectId/threadId, or binding to use it.", details: { sessionId: session.sessionId, actualBinding: session.binding || null } };
+    if (bound && !requested) {
+      // 项目层绑定（Codex 老通道）沿用原有「必须携带匹配选择器」的约束，保证 67 条老绑定行为不变；
+      // agent 层绑定（DeepSeek/ZCode 面板保存的那份）本身就是对话身份，显式 sessionId 已足够授权。
+      if (effectiveBindingSource(session) !== "project") return session;
+      throw { code: "SESSION_BINDING_REQUIRED", message: "Session " + session.sessionId + " is bound to a project/thread (agentProvider=" + providerLabel(session) + "). Provide matching bindingId, projectId/threadId, or binding to use it.", details: { sessionId: session.sessionId, actualBinding: bound, agentProvider: bindingAgentProvider(session), bindingSource: effectiveBindingSource(session) } };
     }
-    if (session?.binding && requested && !hasBindingSelector(requested)) throw { code: "PROJECT_BINDING_REQUIRED", message: "请提供项目或对话绑定信息（项目、对话或 bindingId）。", details: { sessionId: session.sessionId } };
+    if (bound && requested && !hasBindingSelector(requested)) throw { code: "PROJECT_BINDING_REQUIRED", message: "请提供项目或对话绑定信息（项目、对话或 bindingId）。", details: { sessionId: session.sessionId, agentProvider: bindingAgentProvider(session) } };
     if (session && requested && !bindingMatches(session, requested) && !crossThreadSessionAccessAllowed(session, requested, true)) {
-      throw { code: "SESSION_BINDING_MISMATCH", message: "Session " + session.sessionId + " is not bound to the requested Codex project/thread. 可执行任一处理：① 调用 wps.save_binding 以当前身份接管该会话绑定（等同面板“保存绑定”）；② 在参数中携带 actualBinding.projectPath/projectId 走项目级匹配；③ 在 WPS Connector 面板为目标文档重新保存绑定。", details: { sessionId: session.sessionId, requestedBinding: requested, actualBinding: session.binding || null, aliases: ["BINDING_MISMATCH"], nextActions: ["调用 wps.save_binding {sessionId, projectName?, projectPath?, projectId?} 接管绑定", "按 actualBinding.projectPath/projectId 传参走项目级匹配", "或在 WPS Connector 面板重新保存绑定"] } };
+      throw { code: "SESSION_BINDING_MISMATCH", message: "Session " + session.sessionId + " is bound to a different project/thread (agentProvider=" + providerLabel(session) + "). 可执行任一处理：① 调用 wps.save_binding 以当前身份接管该会话绑定（等同面板「保存绑定」）；② 在参数中携带 actualBinding.projectPath/projectId 走项目级匹配；③ 在 WPS Connector 面板为目标文档重新保存绑定。", details: { sessionId: session.sessionId, requestedBinding: requested, actualBinding: bound || null, agentProvider: bindingAgentProvider(session), effectiveBindingSource: effectiveBindingSource(session), aliases: ["BINDING_MISMATCH"], nextActions: ["调用 wps.save_binding {sessionId, projectName?, projectPath?, projectId?} 接管绑定", "按 actualBinding.projectPath/projectId 传参走项目级匹配", "或在 WPS Connector 面板重新保存绑定"] } };
     }
     return session;
   }
@@ -856,7 +905,7 @@ function selectSession(input = {}, expectedHostPrefix, toolName = "tool") {
   const candidates = [...sessions.values()]
     .filter((s) => s.status === "online")
     .filter((s) => !expectedHostPrefix || String(s.host || "").startsWith(expectedHostPrefix));
-  if (!requested) throw { code: "PROJECT_BINDING_REQUIRED", message: "执行 " + toolName + " 前必须先绑定 Codex 项目。", details: { candidateCount: candidates.length, candidates: candidates.map((session) => ({ sessionId: session.sessionId, host: session.host, documentName: session.documentName })) } };
+  if (!requested) throw { code: "PROJECT_BINDING_REQUIRED", message: "执行 " + toolName + " 前必须先绑定项目或对话。", details: { candidateCount: candidates.length, candidates: candidates.map((session) => ({ sessionId: session.sessionId, host: session.host, documentName: session.documentName, agentProvider: bindingAgentProvider(session) })) } };
   if (!hasBindingSelector(requested)) throw { code: "PROJECT_BINDING_REQUIRED", message: "请提供项目或对话绑定信息后再执行 " + toolName + ".", details: { requestedBinding: requested } };
   const matches = candidates.filter((session) => bindingMatches(session, requested));
   if (requested && !matches.length) {
@@ -865,7 +914,7 @@ function selectSession(input = {}, expectedHostPrefix, toolName = "tool") {
       const latest = waiting.sort((a, b) => sessionLastSeenMs(b) - sessionLastSeenMs(a))[0];
       throw { code: "SESSION_WAITING_FOR_DOCUMENT", message: "The target document is bound but not currently executable. Switch back to the bound WPS document, then retry " + toolName + ".", details: { requestedBinding: requested, sessionId: latest.sessionId, documentName: latest.documentName, documentKey: latest.documentKey, lastSeenAt: latest.lastSeenAt, displayStatus: sessionAvailability(latest).displayStatus } };
     }
-    throw { code: "SESSION_BINDING_REQUIRED", message: "No online WPS session is bound to the requested Codex project/thread for " + toolName + ".", details: { requestedBinding: requested, candidateCount: candidates.length, candidates: candidates.map((session) => ({ sessionId: session.sessionId, host: session.host, documentName: session.documentName, binding: session.binding || null })) } };
+    throw { code: "SESSION_BINDING_REQUIRED", message: "No online WPS session is bound to the requested project/thread for " + toolName + ".", details: { requestedBinding: requested, candidateCount: candidates.length, candidates: candidates.map((session) => ({ sessionId: session.sessionId, host: session.host, documentName: session.documentName, binding: effectiveBinding(session), agentProvider: bindingAgentProvider(session) })) } };
   }
   const explicitDocumentSelector = Boolean(input.documentKey || input.documentName || input.bindingId);
   if (matches.length > 1 && !explicitDocumentSelector) {
@@ -879,7 +928,8 @@ function selectSession(input = {}, expectedHostPrefix, toolName = "tool") {
           host: session.host,
           documentName: session.documentName,
           documentKey: session.documentKey,
-          binding: session.binding || null,
+          binding: effectiveBinding(session),
+          agentProvider: bindingAgentProvider(session),
         })),
       },
     };
@@ -1025,6 +1075,7 @@ async function probeJson(url) {
   }
 }
 function summarizeSessionForAgent(session) {
+  const info = effectiveBindingInfo(session);
   return {
     sessionId: session.sessionId,
     host: session.host,
@@ -1033,8 +1084,11 @@ function summarizeSessionForAgent(session) {
     documentKey: session.documentKey,
     clientVersion: session.clientVersion || "",
     clientBuild: session.clientBuild || "",
-    bound: Boolean(session.binding),
+    bound: Boolean(info.binding),
     binding: session.binding || null,
+    effectiveBinding: info.binding || null,
+    bindingSource: info.source,
+    agentProvider: String(info.binding?.agentProvider || ""),
     operationScope: session.operationScope || { mode: "document" },
     emptyDocumentName: Boolean(session.emptyDocumentName),
     emptyDocumentPath: Boolean(session.emptyDocumentPath),
@@ -1067,7 +1121,7 @@ async function connectionStatus(input = {}) {
   if (input.host && !online.some((session) => String(session.host || "").startsWith(normalizeHost(input.host)))) issues.push({ code: "NO_ONLINE_HOST_SESSION", message: "No online session matches the requested host.", details: { host: input.host } });
   if (requested && !onlineBound.some((session) => bindingMatches(session, requested))) {
     if (waitingBound.length) issues.push({ code: "SESSION_WAITING_FOR_DOCUMENT", message: "The requested binding exists, but its WPS document is not currently executable. Switch back to the bound document.", details: { requestedBinding: requested, sessions: waitingBound.map((session) => ({ sessionId: session.sessionId, host: session.host, documentName: session.documentName, documentKey: session.documentKey, lastSeenAt: session.lastSeenAt, displayStatus: session.displayStatus })) } });
-    else issues.push({ code: "NO_BOUND_SESSION", message: "No online session is bound to the requested Codex project/thread.", details: { requestedBinding: requested } });
+    else issues.push({ code: "NO_BOUND_SESSION", message: "No online WPS session is bound to the requested project/thread (agentProvider=" + (onlineBound.map((session) => session.agentProvider).filter(Boolean)[0] || "none") + ").", details: { requestedBinding: requested, boundSessions: onlineBound.map((session) => ({ sessionId: session.sessionId, documentName: session.documentName, agentProvider: session.agentProvider, bindingSource: session.bindingSource })) } });
   }
   if (input.host && candidates.filter((session) => session.status === "online").length > 1 && !input.sessionId && !input.documentKey && !input.documentName && !input.bindingId) {
     issues.push({
@@ -1087,13 +1141,13 @@ async function connectionStatus(input = {}) {
   if (input.sessionId) {
     const exact = filtered.find((session) => session.sessionId === input.sessionId);
     if (exact && exact.status !== "online") issues.push({ code: exact.bound ? "SESSION_WAITING_FOR_DOCUMENT" : "SESSION_OFFLINE", message: exact.bound ? "The requested session is bound but waiting for you to switch back to that WPS document." : "The requested session is registered but offline.", details: { sessionId: input.sessionId, lastSeenAt: exact.lastSeenAt, documentName: exact.documentName, displayStatus: exact.displayStatus } });
-    if (exact && requested && !bindingMatches(exact, requested) && !crossThreadSessionAccessAllowed(exact, requested, true)) issues.push({ code: "SESSION_BINDING_MISMATCH", message: "The requested session is bound to a different Codex project/thread.", details: { sessionId: input.sessionId, requestedBinding: requested, actualBinding: exact.binding, nextActions: ["调用 wps.save_binding {sessionId, projectName?, projectPath?, projectId?} 以当前线程身份接管绑定", "或按 actualBinding.projectPath/projectId 传参走项目级匹配", "或在 WPS Connector 面板重新保存绑定"] } });
+    if (exact && requested && !bindingMatches(exact, requested) && !crossThreadSessionAccessAllowed(exact, requested, true)) issues.push({ code: "SESSION_BINDING_MISMATCH", message: "The requested session is bound to a different project/thread (agentProvider=" + (exact.agentProvider || "none") + ").", details: { sessionId: input.sessionId, requestedBinding: requested, actualBinding: exact.effectiveBinding, bindingSource: exact.bindingSource, agentProvider: exact.agentProvider, nextActions: ["调用 wps.save_binding {sessionId, projectName?, projectPath?, projectId?} 以当前线程身份接管绑定", "或按 actualBinding.projectPath/projectId 传参走项目级匹配", "或在 WPS Connector 面板重新保存绑定"] } });
   }
   const nextActions = [];
   if (!issues.length && recommended) nextActions.push("Use recommendedSession.sessionId for tool calls, or pass the same binding selector to let the bridge route automatically.");
   if (issues.some((issue) => issue.code === "SESSION_WAITING_FOR_DOCUMENT")) nextActions.push("Switch back to the bound WPS document shown in details, wait for it to become 当前可执行, then retry.");
   if (issues.some((issue) => issue.code === "NO_ONLINE_SESSIONS" || issue.code === "SESSION_OFFLINE" || issue.code === "NO_ONLINE_HOST_SESSION")) nextActions.push("Open WPS, show the WPS Connector pane, and confirm the pane version is current before retrying.");
-  if (issues.some((issue) => issue.code === "NO_BOUND_SESSION" || issue.code === "SESSION_BINDING_MISMATCH")) nextActions.push("跨线程访问（如 ZCode threadId=\"zcode\" 访问旧 Codex 绑定）可任选：① 调用参数带上目标文档的 projectPath/projectId（项目级回退，默认开启，WPS_CONNECTOR_ALLOW_PROJECT_FALLBACK=0 关闭）；② 直接传目标 sessionId（显式 sessionId 允许跨线程）；③ 调用 wps.save_binding {sessionId, projectName?, projectPath?} 以当前身份接管绑定；④ 在 WPS Connector 面板重新保存绑定。");
+  if (issues.some((issue) => issue.code === "NO_BOUND_SESSION" || issue.code === "SESSION_BINDING_MISMATCH")) nextActions.push("跨线程访问（如其它 Agent 对话访问旧绑定）可任选：① 调用参数带上目标文档的 projectPath/projectId（项目级回退，默认开启，WPS_CONNECTOR_ALLOW_PROJECT_FALLBACK=0 关闭）；② 直接传目标 sessionId（显式 sessionId 允许跨线程）；③ 调用 wps.save_binding {sessionId, projectName?, projectPath?} 以当前身份接管绑定；④ 在 WPS Connector 面板重新保存绑定。");
   if (issues.some((issue) => issue.code === "AMBIGUOUS_SESSION")) nextActions.push("Use the sessionId from candidates for each spreadsheet, or pass documentKey/documentName; parallel calls with different sessionIds are supported.");
   const bridgeHealth = { ok: true, url: `http://${host}:${port}/api/health`, time: nowIso() };
   const addinHealth = await probeJson(`${addinUrl}/health`);
@@ -2436,7 +2490,7 @@ async function runTool(toolName, input) {
   pruneOfflineSessions();
   if (session.status !== "online") {
     const availability = sessionAvailability(session);
-    if (session.binding) throw { code: "SESSION_WAITING_FOR_DOCUMENT", message: `Session ${session.sessionId} is bound but not currently executable. Switch back to ${session.documentName || "the bound WPS document"}, then retry.`, details: { sessionId: session.sessionId, toolName, requestedArgs: input, lastSeenAt: session.lastSeenAt, documentName: session.documentName, documentKey: session.documentKey, displayStatus: availability.displayStatus } };
+    if (effectiveBinding(session)) throw { code: "SESSION_WAITING_FOR_DOCUMENT", message: `Session ${session.sessionId} is bound but not currently executable. Switch back to ${session.documentName || "the bound WPS document"}, then retry.`, details: { sessionId: session.sessionId, toolName, requestedArgs: input, lastSeenAt: session.lastSeenAt, documentName: session.documentName, documentKey: session.documentKey, displayStatus: availability.displayStatus } };
     throw { code: "SESSION_OFFLINE", message: `Session ${session.sessionId} is offline. Reopen the WPS Connector pane for this document.`, details: { sessionId: session.sessionId, toolName, requestedArgs: input, lastSeenAt: session.lastSeenAt, documentName: session.documentName, documentKey: session.documentKey } };
   }
   const command = enqueueCommand(session, toolName, input);
@@ -2491,6 +2545,21 @@ async function handle(req, res) {
       pruneOfflineSessions();
       const matches = [...sessions.values()].filter((session) => session.status === "online" && savedAgentThread(session, "deepseek")?.threadId === threadId);
       return sendJson(res, 200, { ok: true, sessions: matches.map((session) => ({ sessionId: session.sessionId, host: session.host, documentName: session.documentName, documentKey: session.documentKey, availability: sessionAvailability(session).availability })), count: matches.length });
+    }
+    if (req.method === "POST" && pathname === "/api/deepseek/status") {
+      // DSH 侧自查用：同一份判断逻辑（effectiveBinding）在这里也要体现，
+      // 否则「面板说已保存 / 工具说没绑定」的分裂会在 DSH 侧复现一次。
+      assertAgentOrigin(req);
+      const body = await readJson(req);
+      const threadId = String(body.threadId || "");
+      pruneOfflineSessions();
+      const matched = [...sessions.values()].filter((session) => session.status === "online" && savedAgentThread(session, "deepseek")?.threadId === threadId);
+      return sendJson(res, 200, {
+        ok: true,
+        threadId,
+        count: matched.length,
+        sessions: matched.map((session) => ({ sessionId: session.sessionId, host: session.host, documentName: session.documentName, documentKey: session.documentKey, availability: sessionAvailability(session).availability, bindingSource: effectiveBindingSource(session), agentProvider: bindingAgentProvider(session) })),
+      });
     }
     if (req.method === "POST" && pathname === "/api/deepseek/tool") {
       assertAgentOrigin(req);
@@ -2660,7 +2729,7 @@ await loadTableFormatTemplates();
 await loadAgentProviderState();
 await reconcileConnectorState();
 process.on("exit", () => { codexAgent.close(); zcodeAgent?.close(); });
-startConnectorPlatformHeartbeat({ version: "0.2.2" });
+startConnectorPlatformHeartbeat({ version: "0.2.3" });
 const server = createServer(handle);
 server.listen(port, host, () => {
   console.error(`wps-connector bridge listening on http://${host}:${port}`);
