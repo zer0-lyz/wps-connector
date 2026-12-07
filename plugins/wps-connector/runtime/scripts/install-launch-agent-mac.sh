@@ -3,6 +3,10 @@ set -euo pipefail
 RUNTIME_ROOT="${WPS_CONNECTOR_RUNTIME_ROOT:-$HOME/.local/share/wps-connector/runtime}"
 AGENT_DIR="$HOME/Library/LaunchAgents"
 UID_VALUE="$(id -u)"
+# launchd's gui domain does not inherit the login shell PATH; carry the
+# installing shell's PATH so the bridge can spawn the Codex CLI (~/.local/bin,
+# Homebrew prefix) instead of failing with spawn codex ENOENT.
+AGENT_PATH="${WPS_CONNECTOR_LAUNCH_PATH:-$PATH}"
 NODE_BIN="${WPS_CONNECTOR_NODE_BIN:-$(command -v node)}"
 if [[ -z "$NODE_BIN" ]]; then
   echo "Node.js is required to install WPS Connector LaunchAgents." >&2
@@ -45,6 +49,8 @@ write_agent() {
   <string>$RUNTIME_ROOT</string>
   <key>EnvironmentVariables</key>
   <dict>
+    <key>PATH</key>
+    <string>$AGENT_PATH</string>
     <key>WPS_CONNECTOR_RUNTIME_ROOT</key>
     <string>$RUNTIME_ROOT</string>
     <key>WPS_CONNECTOR_BINDINGS_PATH</key>

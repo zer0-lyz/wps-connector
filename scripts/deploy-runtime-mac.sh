@@ -170,6 +170,11 @@ else
   printf 'Skipped plugin metadata update: complete plugin source not found at %s\n' "$PLUGIN_DIR"
 fi
 
+# Refresh the LaunchAgent plists so a PATH captured by an older install is
+# updated; otherwise launchd keeps the stale gui-domain PATH and the bridge
+# cannot spawn the Codex CLI (spawn codex ENOENT).
+WPS_CONNECTOR_RUNTIME_ROOT="$RUNTIME_ROOT" bash "$SOURCE_DIR/scripts/install-launch-agent-mac.sh" >&2 || true
+
 restart_launch_agent "com.codex.wps-connector.bridge"
 restart_launch_agent "com.codex.wps-connector.addin"
 

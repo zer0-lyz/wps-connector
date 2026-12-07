@@ -11,7 +11,21 @@ import WebSocket from "ws";
 import { displayTextFromPrompt, sourceLabelFromPrompt } from "../../vendor/connector-shared/sourceMetadata.js";
 
 const bundledCodex = "/Applications/ChatGPT.app/Contents/Resources/codex";
+// launchd agents do not inherit the login shell PATH, so a Codex CLI installed
+// in the user's npm prefix (~/.local/bin) or a Homebrew prefix stays invisible
+// even though the CLI works in an interactive terminal.
+const userCodexCandidates = [
+  join(homedir(), ".local", "bin", "codex"),
+  join(homedir(), ".npm-global", "bin", "codex"),
+  "/opt/homebrew/bin/codex",
+  "/usr/local/bin/codex",
+];
 const execFileAsync = promisify(execFile);
+
+function defaultCodexCommand() {
+  if (existsSync(bundledCodex)) return bundledCodex;
+  return userCodexCandidates.find((candidate) => existsSync(candidate)) || "codex";
+}
 
 function agentPath() {
   const separator = process.platform === "win32" ? delimiter : ":";
@@ -164,7 +178,7 @@ export class CodexAgentClient extends EventEmitter {
       || process.env.CONNECTOR_SUITE_CODEX_COMMAND
       || process.env.CODEX_COMMAND
       || process.env.WPS_CONNECTOR_CODEX_BIN
-      || (existsSync(bundledCodex) ? bundledCodex : "codex");
+      || defaultCodexCommand();
     this.command = this.configuredCommand;
     this.resolvedCommand = "";
     const configuredArgs = options.args || parseArgs(process.env.WPS_CONNECTOR_CODEX_ARGS);
