@@ -47,6 +47,25 @@ function Read-StartupReport([string]$Path) {
   try { return Read-ConnectorUtf8Json $Path } catch { return [ordered]@{ status = "invalid"; ok = $false; lastError = $_.Exception.Message; reportPath = $Path } }
 }
 
+# The runtime serves /api/health several seconds before it finishes writing
+# status "ready" into the startup report: after the readiness probe passes it
+# still syncs captured output and stamps updatedAt. Reading the report the
+# instant health succeeds therefore observes status "starting" and fails a
+# perfectly healthy service. Poll the report until it settles instead.
+function Wait-StartupReportReady([string]$Path, [int]$TimeoutSeconds = 30) {
+  $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+  $lastStatus = "missing"
+  while ($true) {
+    $report = Read-StartupReport $Path
+    $lastStatus = if ($report) { [string]$report.status } else { "missing" }
+    if ($lastStatus -eq "ready") { return $report }
+    if ($lastStatus -in @("failed", "invalid", "stopped")) { return $report }
+    if ((Get-Date) -ge $deadline) { break }
+    Start-Sleep -Milliseconds 500
+  }
+  return [ordered]@{ status = $lastStatus; ok = $false; lastError = "Startup report did not reach status 'ready' within $TimeoutSeconds seconds (last status '$lastStatus')."; reportPath = $Path }
+}
+
 function Get-PortDiagnostics([int]$Port) {
   $owners = @()
   $errorText = ""
@@ -174,8 +193,8 @@ function Install-ConnectorTask([string]$TaskName, [string]$Mode) {
     $healthUrl = if ($Mode -eq "bridge") { "http://127.0.0.1:40215/api/health" } else { "http://127.0.0.1:3891/health" }
     $entry.health = Wait-HttpHealth -Url $healthUrl -TimeoutSeconds $ReadyTimeoutSeconds -StartupReportPath $startupReportPath
     if ($entry.health.ok -ne $true) { throw "WPS readiness failed for ${healthUrl}: $($entry.health.lastError) (attempts=$($entry.health.attempts), timeout=$($entry.health.timeoutSeconds)s, report=$startupReportPath)" }
-    $entry.startup = Read-StartupReport $startupReportPath
-    if (-not $entry.startup -or [string]$entry.startup.status -ne "ready") { throw "WPS startup report did not remain ready after health success: $startupReportPath" }
+    $entry.startup = Wait-StartupReportReady $startupReportPath $ReadyTimeoutSeconds
+    if (-not $entry.startup -or [string]$entry.startup.status -ne "ready") { throw "WPS startup report did not remain ready after health success: $startupReportPath (status=$([string]$entry.startup.status), lastError=$([string]$entry.startup.lastError))" }
     Start-Sleep -Seconds 2
     $entry.stability = Wait-HttpHealth -Url $healthUrl -TimeoutSeconds 3 -StartupReportPath $startupReportPath
     if ($entry.stability.ok -ne $true) { throw "WPS readiness was not stable after initial success for ${healthUrl}: $($entry.stability.lastError)" }
@@ -200,7 +219,6 @@ function Install-ConnectorTask([string]$TaskName, [string]$Mode) {
       throw "Scheduled task last result is $lastResult, expected 0 or 267009. The process likely exited during startup."
     }
     $entry.start = [ordered]@{ status = "started"; ok = $true; hresult = 0; error = if ($lastResultStale) { "Stale last task result $lastResult ignored: task is Running and health, startup report and stability probe all passed." } else { "" } }
-    $entry.start = [ordered]@{ status = "started"; ok = $true; hresult = 0; error = "" }
     $taskReport.tasks = @($taskReport.tasks) + @($entry)
   } catch {
     if (-not $entry.health.url) { $entry.health.url = if ($Mode -eq "bridge") { "http://127.0.0.1:40215/api/health" } else { "http://127.0.0.1:3891/health" } }
