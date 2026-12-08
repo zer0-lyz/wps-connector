@@ -1,5 +1,5 @@
 {
-  "productVersion": "0.2.2",
+  "productVersion": "0.2.3",
   "sharedVersion": "0.2.0",
   "source": "@connector-suite/shared",
   "modules": [
@@ -92,7 +92,7 @@
   "files": [
     {
       "file": "browserUiModel.js",
-      "sha256": "4bebc51f2fdedbf292db2b2a6c61c34c58fa8d4a5498dc99210db1ddd4f09f80"
+      "sha256": "9866b57c7dd2c27acfc8da6dcbed8832b41b60b8b1ef7b4aef536d89f1e3de0d"
     },
     {
       "file": "connectorStateClient.js",
@@ -100,7 +100,7 @@
     },
     {
       "file": "featureRegistry.js",
-      "sha256": "1ca13ddb0ffe199bb62493d5de7df33fce62e67950117a14e8e9e1ff4b4594ab"
+      "sha256": "88c280b53400dd8542e7b39418d6806b135bb4809c13ea38aa50c936afe05b80"
     },
     {
       "file": "moduleCatalog.js",

@@ -2660,7 +2660,7 @@ await loadTableFormatTemplates();
 await loadAgentProviderState();
 await reconcileConnectorState();
 process.on("exit", () => { codexAgent.close(); zcodeAgent?.close(); });
-startConnectorPlatformHeartbeat({ version: "0.2.2" });
+startConnectorPlatformHeartbeat({ version: "0.2.3" });
 const server = createServer(handle);
 server.listen(port, host, () => {
   console.error(`wps-connector bridge listening on http://${host}:${port}`);
