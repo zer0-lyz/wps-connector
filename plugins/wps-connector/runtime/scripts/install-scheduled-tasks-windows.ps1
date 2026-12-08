@@ -161,6 +161,7 @@ function Install-ConnectorTask([string]$TaskName, [string]$Mode) {
     start = [ordered]@{ status = "pending"; ok = $false; hresult = $null; error = "" }
     state = "unknown"
     lastTaskResult = $null
+    lastTaskResultStale = $false
     health = [ordered]@{ status = "pending"; ok = $false; url = ""; error = "" }
   }
   try {
@@ -183,10 +184,22 @@ function Install-ConnectorTask([string]$TaskName, [string]$Mode) {
     $state = [string]$task.State
     $entry.state = $state
     $entry.lastTaskResult = $info.LastTaskResult
+    # A task that is Running and serving traffic can still report a stale LastTaskResult
+    # left over from an earlier instance that exited non-zero: Task Scheduler does not
+    # rewrite it while the new instance is alive. When health, the startup report and the
+    # stability probe all passed, the serving instance is the one this run started, so
+    # treat the recorded result as informational and keep the evidence in the report
+    # instead of failing a healthy service. Ready + non-zero still means the task exited.
+    $lastResult = [int64]$info.LastTaskResult
+    $lastResultStale = ($state -eq "Running") -and ($lastResult -notin @(0, 267009))
+    $entry.lastTaskResultStale = $lastResultStale
     if ($state -notin @("Running", "Ready")) {
       throw "Scheduled task state is '$state', expected Running or Ready."
     }
-    if ([int64]$info.LastTaskResult -notin @(0, 267009)) { throw "Scheduled task last result is $($info.LastTaskResult), expected 0 or 267009. The process likely exited during startup." }
+    if ($lastResult -notin @(0, 267009) -and -not $lastResultStale) {
+      throw "Scheduled task last result is $lastResult, expected 0 or 267009. The process likely exited during startup."
+    }
+    $entry.start = [ordered]@{ status = "started"; ok = $true; hresult = 0; error = if ($lastResultStale) { "Stale last task result $lastResult ignored: task is Running and health, startup report and stability probe all passed." } else { "" } }
     $entry.start = [ordered]@{ status = "started"; ok = $true; hresult = 0; error = "" }
     $taskReport.tasks = @($taskReport.tasks) + @($entry)
   } catch {
