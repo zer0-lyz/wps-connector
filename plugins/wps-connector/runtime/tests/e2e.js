@@ -164,7 +164,11 @@ async function main() {
       assert(source.includes('table-format-templates.local.json'), `${deployScript} must carry forward saved table format templates.`);
     }
   }
+  // The Windows payload ships no plugins/wps-connector/runtime mirror (the runtime is
+  // deployed from the source tree), so the mirror assertion is optional here exactly as
+  // it is for macOS above. Unguarded readFileSync made the packaged suite fail with ENOENT.
   for (const deployScript of ["scripts/deploy-runtime-windows.ps1", "plugins/wps-connector/runtime/scripts/deploy-runtime-windows.ps1"]) {
+    if (!existsSync(deployScript)) continue;
     const source = readFileSync(deployScript, "utf8");
     assert(source.includes('"et-wpp-source-cache.local.json"'), `${deployScript} must carry forward the local WPS table source cache.`);
   }
