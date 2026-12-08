@@ -200,7 +200,6 @@ function Install-ConnectorTask([string]$TaskName, [string]$Mode) {
       throw "Scheduled task last result is $lastResult, expected 0 or 267009. The process likely exited during startup."
     }
     $entry.start = [ordered]@{ status = "started"; ok = $true; hresult = 0; error = if ($lastResultStale) { "Stale last task result $lastResult ignored: task is Running and health, startup report and stability probe all passed." } else { "" } }
-    $entry.start = [ordered]@{ status = "started"; ok = $true; hresult = 0; error = "" }
     $taskReport.tasks = @($taskReport.tasks) + @($entry)
   } catch {
     if (-not $entry.health.url) { $entry.health.url = if ($Mode -eq "bridge") { "http://127.0.0.1:40215/api/health" } else { "http://127.0.0.1:3891/health" } }
