@@ -9,7 +9,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { startServer } from '../deepseek/index.js';
 
 const dir = await mkdtemp(join(tmpdir(), 'wps-dsh-binding-'));
-const socket = join(dir, 'dsh.sock');
+// Windows 不能对文件系统路径做 AF_UNIX listen，测试改用同进程唯一命名管道。
+const socket = process.platform === 'win32' ? `\\\\.\\pipe\\wps-dsh-binding-${process.pid}` : join(dir, 'dsh.sock');
 const close = await startServer({ connection: { browserPeer: {} }, typertGateway: { invoke: async () => ({ items: [{ sessionId: 'dsh-1', cwd: '/tmp/demo', projections: { values: { title: '示例' } } }] }) } }, socket);
 const listener = createServer(); await new Promise((resolve) => listener.listen(0, '127.0.0.1', resolve));
 const port = listener.address().port; await new Promise((resolve) => listener.close(resolve));

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { defaultSocketPath, socketExists } from "../../deepseek/transport.js";
 
 const defaultZcodeCommand = join(homedir(), "Applications/ZCode.app/Contents/Frameworks/ZCode Helper.app/Contents/MacOS/ZCode Helper");
 const macZcodeCommand = "/Applications/ZCode.app/Contents/Frameworks/ZCode Helper.app/Contents/MacOS/ZCode Helper";
@@ -175,9 +176,8 @@ export function zcodeAccountProviderConfig(env = process.env, launch = zcodeLaun
 
 export function configuredAgentProviders(env = process.env) {
   const zcode = zcodeLaunchConfig(env);
-  const deepseekSocket = String(env.WPS_DSH_SOCKET || join(String(env.HOME || homedir()), ".dsh/wps-connector.sock"));
-  let deepseekReady = false;
-  try { deepseekReady = statSync(deepseekSocket).isSocket(); } catch {}
+  const deepseekSocket = defaultSocketPath("WPS_DSH_SOCKET", "wps-connector.sock", env);
+  const deepseekReady = socketExists(deepseekSocket);
   return [
     { id: "codex", label: "Codex", configured: true, available: true, mode: "desktop-shared", description: "使用当前 Codex Desktop 对话" },
     { id: "deepseek", label: "DeepSeek Harness", available: deepseekReady, configured: deepseekReady, mode: "desktop-catalog", status: deepseekReady ? "document-tools" : "not-connected", description: deepseekReady ? "可选择 DeepSeek 项目和对话；支持从 DeepSeek 操作文档" : "等待 DeepSeek 桌面连接器启动" },

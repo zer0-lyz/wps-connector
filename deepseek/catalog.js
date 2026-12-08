@@ -1,8 +1,8 @@
 import { createConnection } from 'node:net';
-import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename } from 'node:path';
+import { defaultSocketPath } from './transport.js';
 
-export async function deepseekCatalog(path = process.env.WPS_DSH_SOCKET || join(homedir(), '.dsh', 'wps-connector.sock')) {
+export async function deepseekCatalog(path = defaultSocketPath('WPS_DSH_SOCKET', 'wps-connector.sock')) {
   const response = await new Promise((resolve, reject) => {
     const socket = createConnection(path);
     let data = '';

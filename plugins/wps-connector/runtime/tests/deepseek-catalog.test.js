@@ -5,9 +5,11 @@ import { tmpdir } from 'node:os';
 import { createConnection } from 'node:net';
 import { startServer } from '../deepseek/index.js';
 import { deepseekCatalog } from '../deepseek/catalog.js';
+import { isPipePath } from '../deepseek/transport.js';
 
 const dir = await mkdtemp(join(tmpdir(), 'wps-dsh-'));
-const path = join(dir, 'bridge.sock');
+// Windows 不能对文件系统路径做 AF_UNIX listen，测试改用同进程唯一命名管道。
+const path = process.platform === 'win32' ? `\\\\.\\pipe\\wps-dsh-catalog-${process.pid}` : join(dir, 'bridge.sock');
 const peer = {};
 const ctx = { connection: { browserPeer: peer }, typertGateway: { async invoke(request) {
   assert.equal(request.peer, peer);
@@ -21,7 +23,8 @@ const ctx = { connection: { browserPeer: peer }, typertGateway: { async invoke(r
 let close;
 try {
   close = await startServer(ctx, path);
-  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  // 命名管道没有可 stat 的文件系统节点，权限位断言只对 POSIX 有意义。
+  if (!isPipePath(path)) assert.equal((await stat(path)).mode & 0o777, 0o600);
   const result = await deepseekCatalog(path);
   assert.equal(result.projects.length, 1);
   assert.deepEqual(result.threads.map((row) => row.id), ['one', 'two']);

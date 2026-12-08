@@ -1,14 +1,16 @@
 import { createServer, createConnection } from 'node:net';
 import { chmod, lstat, unlink } from 'node:fs/promises';
-import { join } from 'node:path';
-import { homedir } from 'node:os';
+import { defaultSocketPath, isPipePath } from './transport.js';
 import { registerWpsTools } from './wpsTools.js';
 
 export const name = 'wps-connector-deepseek';
 export const inject = ['typertGateway', 'connection', 'tools'];
-const socketPath = () => process.env.WPS_DSH_SOCKET || join(homedir(), '.dsh', 'wps-connector.sock');
+const socketPath = () => defaultSocketPath('WPS_DSH_SOCKET', 'wps-connector.sock');
 
 async function removeStaleSocket(path) {
+  // 命名管道随监听进程存在，不留可清理的文件系统节点；重复监听由 listen 的
+  // EADDRINUSE 统一翻译成「already active」。
+  if (isPipePath(path)) return;
   let info;
   try { info = await lstat(path); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
   if (!info.isSocket() || info.uid !== process.getuid()) throw new Error('Existing connector socket is not owned by this user');
@@ -41,9 +43,12 @@ export async function startServer(ctx, path = socketPath()) {
     });
     socket.on('error', () => {});
   });
-  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(path, resolve); });
-  await chmod(path, 0o600);
-  return async () => { await new Promise((resolve) => server.close(resolve)); await unlink(path).catch(() => {}); };
+  await new Promise((resolve, reject) => {
+    server.once('error', (error) => reject(error.code === 'EADDRINUSE' ? new Error('Connector socket is already active') : error));
+    server.listen(path, resolve);
+  });
+  if (!isPipePath(path)) await chmod(path, 0o600);
+  return async () => { await new Promise((resolve) => server.close(resolve)); if (!isPipePath(path)) await unlink(path).catch(() => {}); };
 }
 
 export function apply(ctx) {
