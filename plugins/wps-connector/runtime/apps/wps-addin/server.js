@@ -2,11 +2,61 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { existsSync, watch } from "node:fs";
+import { registrationMatchesContract, repairWpsRegistration } from "../../scripts/wps-registration-repair.js";
 
 const host = process.env.WPS_CONNECTOR_ADDIN_HOST || "127.0.0.1";
 const port = Number(process.env.WPS_CONNECTOR_ADDIN_PORT || 3891);
 const runtimeRoot = process.env.WPS_CONNECTOR_RUNTIME_ROOT || join(homedir(), ".local/share/wps-connector/runtime");
 const rootDir = process.env.WPS_CONNECTOR_ADDIN_ROOT || join(runtimeRoot, "apps/wps-addin");
+
+// WPS rewrites publish.xml / authaddin.json a few seconds after wps.exe or et.exe starts and
+// flips the connector rows back to enable="enable_dev". A one-shot post-install repair is
+// undone on the next document open, so the add-in server keeps the registration pinned to the
+// deployed contract for as long as it runs.
+const registrationWatchEnabled = process.env.WPS_CONNECTOR_REGISTRATION_WATCH !== "off";
+const jsaddonsDir = process.env.WPS_JSADDONS_DIR || join(process.env.APPDATA || join(homedir(), "AppData", "Roaming"), "kingsoft", "wps", "jsaddons");
+const contractPath = process.env.WPS_ADDIN_CONTRACT || join(runtimeRoot, "config", "windows-addin-contract.json");
+const registrationBackupRoot = process.env.WPS_JSADDONS_BACKUP_ROOT
+  || join(process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "Connector Suite", "backups", "wps-jsaddons");
+let repairTimer = null;
+let repairs = 0;
+
+function repairNow(reason) {
+  try {
+    const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 12);
+    const result = repairWpsRegistration({ contractPath, jsaddonsDir, backupDir: join(registrationBackupRoot, `watch-${stamp}`), stamp });
+    if (result.changed) {
+      repairs += 1;
+      console.error(`[wps-addin] repaired WPS registration (${reason}); repairs=${repairs}`);
+    }
+  } catch (error) {
+    console.error(`[wps-addin] registration repair skipped (${reason}): ${error?.message || error}`);
+  }
+}
+
+function scheduleRepair(reason) {
+  if (!registrationWatchEnabled || repairTimer) return;
+  // WPS writes the file in several bursts; repair once the dust settles.
+  repairTimer = setTimeout(() => {
+    repairTimer = null;
+    if (!registrationMatchesContract({ contractPath, jsaddonsDir })) repairNow(reason);
+  }, 1500);
+  if (typeof repairTimer.unref === "function") repairTimer.unref();
+}
+
+function startRegistrationWatch() {
+  if (!registrationWatchEnabled || !existsSync(jsaddonsDir) || !existsSync(contractPath)) return;
+  scheduleRepair("startup");
+  try {
+    watch(jsaddonsDir, (_event, fileName) => {
+      if (fileName && !/^(publish\.xml|authaddin\.json)$/.test(String(fileName))) return;
+      scheduleRepair(`change:${fileName || "unknown"}`);
+    });
+  } catch (error) {
+    console.error(`[wps-addin] registration watch unavailable: ${error?.message || error}`);
+  }
+}
 
 const mimeTypes = {
   ".html": "text/html; charset=utf-8",
@@ -62,7 +112,18 @@ async function handle(req, res) {
     if (safeMethod && pathname === "/images/js-debug.svg") return sendAsset(res, "images/js-debug.svg");
     if (req.method === "GET" && pathname === "/health") {
       res.writeHead(200, { "content-type": "application/json; charset=utf-8", "access-control-allow-origin": "*" });
-      return res.end(JSON.stringify({ ok: true, name: "wps-connector-addin", time: new Date().toISOString() }, null, 2));
+      return res.end(JSON.stringify({
+        ok: true,
+        name: "wps-connector-addin",
+        time: new Date().toISOString(),
+        registration: {
+          watching: registrationWatchEnabled,
+          repairs,
+          matchesContract: registrationMatchesContract({ contractPath, jsaddonsDir }),
+          contractPath,
+          jsaddonsDir,
+        },
+      }, null, 2));
     }
     res.writeHead(404, { "content-type": "text/plain; charset=utf-8", "access-control-allow-origin": "*" });
     res.end("Not Found");
@@ -79,4 +140,5 @@ server.on("error", (error) => {
 });
 server.listen(port, host, () => {
   console.error(`wps-connector addin server listening on http://${host}:${port}`);
+  startRegistrationWatch();
 });
