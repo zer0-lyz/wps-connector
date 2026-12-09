@@ -187,7 +187,7 @@ function Install-ConnectorTask([string]$TaskName, [string]$Mode) {
     if (-not $context.isAdministrator) {
       throw "SCHEDULED_TASK_ELEVATION_REQUIRED: Register-ScheduledTask requires an elevated Windows PowerShell process. User=$($context.user), SID=$($context.userSid), Integrity=$($context.integrityLevel)."
     }
-    Register-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Action $action -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew) -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $context.user) -Principal $principal -Force | Out-Null
+    Register-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Action $action -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DontStopOnIdleEnd -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew) -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $context.user) -Principal $principal -Force | Out-Null
     $entry.registration = [ordered]@{ status = "registered"; ok = $true; hresult = 0; error = "" }
     Start-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
     $healthUrl = if ($Mode -eq "bridge") { "http://127.0.0.1:40215/api/health" } else { "http://127.0.0.1:3891/health" }
