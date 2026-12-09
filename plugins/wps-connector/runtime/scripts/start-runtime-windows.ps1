@@ -47,6 +47,53 @@ function Get-ArrayText([object]$Items) {
   return @($Items | ForEach-Object { [string]$_ })
 }
 
+# Windows PowerShell 5.1 crashes the whole host when an asynchronous
+# OutputDataReceived/ErrorDataReceived script block runs on a .NET threadpool
+# thread while the main thread is blocked inside Process.WaitForExit()
+# (Windows Error Reporting: Management.Automation.ScriptBlock.GetContextFromTLS /
+# PSInvalidOperation). The child Node process survives the crash, so the
+# launcher vanishes and the scheduled task reports exit code 2 while the
+# service keeps answering /health. Redirect the child streams to files instead:
+# no callback ever runs on a foreign thread.
+function New-CapturePath([string]$Suffix) {
+  $captureDir = Join-Path $logsDir ("capture-{0}" -f $effectiveRunId)
+  New-Item -ItemType Directory -Path $captureDir -Force | Out-Null
+  return (Join-Path $captureDir ("wps-{0}.{1}.log" -f $Mode, $Suffix))
+}
+
+function Read-CapturedOutput([string]$Path) {
+  $lines = New-Object System.Collections.ArrayList
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return @() }
+  $content = ""
+  try {
+    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+      $reader = New-Object System.IO.StreamReader($stream, (New-Object System.Text.UTF8Encoding($false)), $true)
+      try { $content = $reader.ReadToEnd() } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
+  } catch {
+    return @()
+  }
+  foreach ($line in ($content -split "`r?`n")) {
+    if ($line) { $null = $lines.Add([string]$line) }
+  }
+  return @($lines)
+}
+
+function Sync-CapturedOutput {
+  param([string]$StdOutPath, [string]$StdErrPath)
+  $stdoutLines = @(Read-CapturedOutput $StdOutPath)
+  $stderrLines = @(Read-CapturedOutput $StdErrPath)
+  $script:capturedStdout = $stdoutLines
+  $script:capturedStderr = $stderrLines
+  $logged = [int]$script:capturedLoggedStdout
+  for ($i = $logged; $i -lt $stdoutLines.Count; $i++) { Write-Log ("STDOUT: " + [string]$stdoutLines[$i]) }
+  $script:capturedLoggedStdout = $stdoutLines.Count
+  $logged = [int]$script:capturedLoggedStderr
+  for ($i = $logged; $i -lt $stderrLines.Count; $i++) { Write-Log ("STDERR: " + [string]$stderrLines[$i]) }
+  $script:capturedLoggedStderr = $stderrLines.Count
+}
+
 function Write-StartupReport([System.Collections.IDictionary]$Report) {
   $Report.updatedAt = (Get-Date).ToUniversalTime().ToString("o")
   try {
@@ -89,12 +136,49 @@ function Invoke-HealthProbe([string]$Url, [string]$ExpectedName) {
   }
 }
 
+# Get-NetTCPConnection is a cold CIM query against MSFT_NetTCPConnection and costs
+# 1.5-5s per call on a loaded host; netstat.exe -ano answers the same question in
+# ~0.1s. The CIM query is kept only as a fallback for hosts without netstat.
+function Get-ListeningProcessIds([int]$Port) {
+  $pids = New-Object System.Collections.ArrayList
+  $diagnosticError = ""
+  $netstatAnswered = $false
+  try {
+    $pattern = ":{0}\s" -f $Port
+    foreach ($line in @(& netstat.exe -ano -p TCP 2>$null)) {
+      $netstatAnswered = $true
+      $text = ([string]$line).Trim()
+      if ($text -notmatch $pattern) { continue }
+      $columns = @($text -split "\s+")
+      if ($columns.Count -lt 5) { continue }
+      if ($columns[0] -ne "TCP" -or $columns[3] -ne "LISTENING") { continue }
+      $ownerPid = 0
+      if (-not [int]::TryParse($columns[4], [ref]$ownerPid)) { continue }
+      if ($ownerPid -le 0) { continue }
+      if (-not $pids.Contains($ownerPid)) { $null = $pids.Add($ownerPid) }
+    }
+  } catch { $diagnosticError = $_.Exception.Message }
+  if (-not $netstatAnswered) {
+    try {
+      foreach ($connection in @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop)) {
+        $ownerPid = [int]$connection.OwningProcess
+        if ($ownerPid -gt 0 -and -not $pids.Contains($ownerPid)) { $null = $pids.Add($ownerPid) }
+      }
+      $diagnosticError = ""
+    } catch { $diagnosticError = $_.Exception.Message }
+  }
+  return [ordered]@{ pids = @($pids); error = $diagnosticError }
+}
+
 function Get-PortDiagnostics([int]$Port) {
   $owners = New-Object System.Collections.ArrayList
   $diagnosticError = ""
+  $listening = $false
   try {
-    foreach ($connection in @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop)) {
-      $ownerPid = [int]$connection.OwningProcess
+    $found = Get-ListeningProcessIds -Port $Port
+    $diagnosticError = [string]$found.error
+    $listening = (@($found.pids).Count -gt 0)
+    foreach ($ownerPid in @($found.pids)) {
       $processInfo = Get-CimInstance Win32_Process -Filter ("ProcessId={0}" -f $ownerPid) -ErrorAction SilentlyContinue
       $null = $owners.Add([ordered]@{
         pid = $ownerPid
@@ -105,7 +189,7 @@ function Get-PortDiagnostics([int]$Port) {
   } catch {
     $diagnosticError = $_.Exception.Message
   }
-  return [ordered]@{ port = $Port; listening = (@($owners).Count -gt 0); owners = @($owners); error = $diagnosticError }
+  return [ordered]@{ port = $Port; listening = $listening; owners = @($owners); error = $diagnosticError }
 }
 
 function Stop-OwnedNodeProcess([System.Diagnostics.Process]$Process) {
@@ -123,6 +207,13 @@ function Wait-ProcessOutput([System.Diagnostics.Process]$Process) {
   try { $Process.WaitForExit() } catch {}
   Start-Sleep -Milliseconds 150
 }
+
+$script:capturedStdout = @()
+$script:capturedStderr = @()
+$script:capturedLoggedStdout = 0
+$script:capturedLoggedStderr = 0
+$stdoutCapturePath = New-CapturePath -Suffix "stdout"
+$stderrCapturePath = New-CapturePath -Suffix "stderr"
 
 try {
   if (-not $NodePath) { $NodePath = (Get-Command node.exe -ErrorAction Stop).Source }
@@ -152,8 +243,8 @@ try {
   $commandLine = (Quote-ProcessArgument $NodePath) + " " + (Quote-ProcessArgument $entry)
   $startupFailureCode = if ($Mode -eq "bridge") { "WPS_BRIDGE_START_FAILED" } else { "WPS_ADDIN_START_FAILED" }
   $readinessFailureCode = if ($Mode -eq "bridge") { "WPS_BRIDGE_READINESS_TIMEOUT" } else { "WPS_ADDIN_READINESS_TIMEOUT" }
-  $stdoutLines = New-Object System.Collections.ArrayList
-  $stderrLines = New-Object System.Collections.ArrayList
+  $stdoutLines = @()
+  $stderrLines = @()
   $targetReport = [ordered]@{
     runId = $effectiveRunId
     mode = $Mode
@@ -179,24 +270,21 @@ try {
   }
   Write-Log "Starting WPS $Mode. NodePath=$NodePath RuntimeDir=$RuntimeDir Entry=$entry CommandLine=$commandLine RunId=$effectiveRunId"
 
-  $process = New-Object System.Diagnostics.Process
-  $process.StartInfo = New-Object System.Diagnostics.ProcessStartInfo
-  $process.StartInfo.FileName = $NodePath
-  $process.StartInfo.Arguments = Quote-ProcessArgument $entry
-  $process.StartInfo.WorkingDirectory = $RuntimeDir
-  $process.StartInfo.UseShellExecute = $false
-  $process.StartInfo.CreateNoWindow = $true
-  $process.StartInfo.RedirectStandardOutput = $true
-  $process.StartInfo.RedirectStandardError = $true
-  $process.add_OutputDataReceived({ param($sender, $event); if ($event.Data) { $null = $stdoutLines.Add([string]$event.Data); Write-Log ("STDOUT: " + [string]$event.Data) } })
-  $process.add_ErrorDataReceived({ param($sender, $event); if ($event.Data) { $null = $stderrLines.Add([string]$event.Data); Write-Log ("STDERR: " + [string]$event.Data) } })
-
-  if (-not $process.Start()) { throw "Node process did not start." }
+  # Do NOT use System.Diagnostics.Process with add_OutputDataReceived /
+  # add_ErrorDataReceived here: Windows PowerShell 5.1 crashes the host when
+  # those callbacks run on a threadpool thread while the main thread blocks in
+  # WaitForExit(). Start-Process with file redirection keeps capture on the
+  # main thread via Sync-CapturedOutput.
+  $process = Start-Process -FilePath $NodePath `
+    -ArgumentList (Quote-ProcessArgument $entry) `
+    -WorkingDirectory $RuntimeDir `
+    -NoNewWindow -PassThru `
+    -RedirectStandardOutput $stdoutCapturePath `
+    -RedirectStandardError $stderrCapturePath
+  if ($null -eq $process) { throw "Node process did not start." }
   $targetReport.processId = [int]$process.Id
   $targetReport.processStartTime = (Get-Date).ToUniversalTime().ToString("o")
   Write-Log "Node process started. PID=$($process.Id)"
-  $process.BeginOutputReadLine()
-  $process.BeginErrorReadLine()
   Write-StartupReport $targetReport
 
   $deadline = (Get-Date).AddSeconds([Math]::Max(5, $ReadyTimeoutSeconds))
@@ -204,9 +292,10 @@ try {
   while ((Get-Date) -lt $deadline) {
     if ($process.HasExited) {
       Wait-ProcessOutput $process
+      Sync-CapturedOutput -StdOutPath $stdoutCapturePath -StdErrPath $stderrCapturePath
       $targetReport.exitCode = [int]$process.ExitCode
-      $targetReport.stdout = Get-ArrayText $stdoutLines
-      $targetReport.stderr = Get-ArrayText $stderrLines
+      $targetReport.stdout = Get-ArrayText $script:capturedStdout
+      $targetReport.stderr = Get-ArrayText $script:capturedStderr
       $targetReport.processEndTime = (Get-Date).ToUniversalTime().ToString("o")
       $targetReport.status = "failed"
       $targetReport.stage = "ProcessExitBeforeReadiness"
@@ -225,8 +314,9 @@ try {
     Start-Sleep -Milliseconds 500
   }
   if (-not $ready) {
-    $targetReport.stdout = Get-ArrayText $stdoutLines
-    $targetReport.stderr = Get-ArrayText $stderrLines
+    Sync-CapturedOutput -StdOutPath $stdoutCapturePath -StdErrPath $stderrCapturePath
+    $targetReport.stdout = Get-ArrayText $script:capturedStdout
+    $targetReport.stderr = Get-ArrayText $script:capturedStderr
     $targetReport.status = "failed"
     $targetReport.stage = "ReadinessTimeout"
     $targetReport.port = Get-PortDiagnostics -Port $port
@@ -236,10 +326,11 @@ try {
     $targetReport.lastError = "WPS $Mode readiness timed out after $ReadyTimeoutSeconds seconds at $($target.url)."
     Stop-OwnedNodeProcess $process
     Wait-ProcessOutput $process
+    Sync-CapturedOutput -StdOutPath $stdoutCapturePath -StdErrPath $stderrCapturePath
     $targetReport.exitCode = if ($process.HasExited) { [int]$process.ExitCode } else { $null }
     $targetReport.processEndTime = (Get-Date).ToUniversalTime().ToString("o")
-    $targetReport.stdout = Get-ArrayText $stdoutLines
-    $targetReport.stderr = Get-ArrayText $stderrLines
+    $targetReport.stdout = Get-ArrayText $script:capturedStdout
+    $targetReport.stderr = Get-ArrayText $script:capturedStderr
     Write-StartupReport $targetReport
     throw ("{0}: {1} LastError={2}; Stdout={3}; Stderr={4}; CommandLine={5}; StartupReport={6}" -f $readinessFailureCode, $targetReport.lastError, $targetReport.readiness.last.error, (($targetReport.stdout -join " | ").Trim()), (($targetReport.stderr -join " | ").Trim()), $commandLine, $StartupReportPath)
   }
@@ -250,18 +341,20 @@ try {
   $targetReport.readiness.ok = $true
   $targetReport.readiness.endedAt = (Get-Date).ToUniversalTime().ToString("o")
   $targetReport.readiness.lastError = ""
-  $targetReport.stdout = Get-ArrayText $stdoutLines
-  $targetReport.stderr = Get-ArrayText $stderrLines
+  Sync-CapturedOutput -StdOutPath $stdoutCapturePath -StdErrPath $stderrCapturePath
+  $targetReport.stdout = Get-ArrayText $script:capturedStdout
+  $targetReport.stderr = Get-ArrayText $script:capturedStderr
   $targetReport.lastError = ""
   Write-StartupReport $targetReport
   Write-Log "WPS $Mode readiness passed. URL=$($target.url) PID=$($process.Id)"
 
   Wait-ProcessOutput $process
+  Sync-CapturedOutput -StdOutPath $stdoutCapturePath -StdErrPath $stderrCapturePath
   $exitCode = [int]$process.ExitCode
   $targetReport.exitCode = $exitCode
   $targetReport.processEndTime = (Get-Date).ToUniversalTime().ToString("o")
-  $targetReport.stdout = Get-ArrayText $stdoutLines
-  $targetReport.stderr = Get-ArrayText $stderrLines
+  $targetReport.stdout = Get-ArrayText $script:capturedStdout
+  $targetReport.stderr = Get-ArrayText $script:capturedStderr
   if ($exitCode -ne 0) {
     $targetReport.status = "failed"
     $targetReport.ok = $false
@@ -288,8 +381,9 @@ try {
       $targetReport.lastError = $message
       if ($process -and $process.HasExited) { $targetReport.exitCode = [int]$process.ExitCode }
       $targetReport.processEndTime = (Get-Date).ToUniversalTime().ToString("o")
-      $targetReport.stdout = Get-ArrayText $stdoutLines
-      $targetReport.stderr = Get-ArrayText $stderrLines
+      Sync-CapturedOutput -StdOutPath $stdoutCapturePath -StdErrPath $stderrCapturePath
+      $targetReport.stdout = Get-ArrayText $script:capturedStdout
+      $targetReport.stderr = Get-ArrayText $script:capturedStderr
       Write-StartupReport $targetReport
     } else {
       Write-StartupReport ([ordered]@{
