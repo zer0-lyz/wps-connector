@@ -66,17 +66,56 @@ function Wait-StartupReportReady([string]$Path, [int]$TimeoutSeconds = 30) {
   return [ordered]@{ status = $lastStatus; ok = $false; lastError = "Startup report did not reach status 'ready' within $TimeoutSeconds seconds (last status '$lastStatus')."; reportPath = $Path }
 }
 
+# Get-NetTCPConnection is a cold CIM query against MSFT_NetTCPConnection and costs
+# 1.5-5s per call on a loaded host. Readiness polls it on every attempt, so the
+# probe alone used to consume the whole readiness budget before Node could bind.
+# netstat.exe -ano answers the same question in ~0.1s; the CIM query is kept only
+# as a fallback for hosts where netstat is unavailable.
+function Get-ListeningProcessIds([int]$Port) {
+  $pids = New-Object System.Collections.ArrayList
+  $errorText = ""
+  $netstatAnswered = $false
+  try {
+    $pattern = ":{0}\s" -f $Port
+    foreach ($line in @(& netstat.exe -ano -p TCP 2>$null)) {
+      $netstatAnswered = $true
+      $text = ([string]$line).Trim()
+      if ($text -notmatch $pattern) { continue }
+      $columns = @($text -split "\s+")
+      if ($columns.Count -lt 5) { continue }
+      if ($columns[0] -ne "TCP" -or $columns[3] -ne "LISTENING") { continue }
+      $ownerPid = 0
+      if (-not [int]::TryParse($columns[4], [ref]$ownerPid)) { continue }
+      if ($ownerPid -le 0) { continue }
+      if (-not $pids.Contains($ownerPid)) { $null = $pids.Add($ownerPid) }
+    }
+  } catch { $errorText = [string]$_.Exception.Message }
+  if (-not $netstatAnswered) {
+    try {
+      foreach ($connection in @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop)) {
+        $ownerPid = [int]$connection.OwningProcess
+        if ($ownerPid -gt 0 -and -not $pids.Contains($ownerPid)) { $null = $pids.Add($ownerPid) }
+      }
+      $errorText = ""
+    } catch { $errorText = [string]$_.Exception.Message }
+  }
+  return [ordered]@{ pids = @($pids); error = $errorText }
+}
+
 function Get-PortDiagnostics([int]$Port) {
   $owners = @()
   $errorText = ""
+  $listening = $false
   try {
-    foreach ($connection in @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop)) {
-      $ownerPid = [int]$connection.OwningProcess
+    $found = Get-ListeningProcessIds -Port $Port
+    $errorText = [string]$found.error
+    $listening = (@($found.pids).Count -gt 0)
+    foreach ($ownerPid in @($found.pids)) {
       $processInfo = Get-CimInstance Win32_Process -Filter ("ProcessId={0}" -f $ownerPid) -ErrorAction SilentlyContinue
       $owners += [ordered]@{ pid = $ownerPid; name = if ($processInfo) { [string]$processInfo.Name } else { "" }; commandLine = if ($processInfo) { [string]$processInfo.CommandLine } else { "" } }
     }
   } catch { $errorText = [string]$_.Exception.Message }
-  return [ordered]@{ port = $Port; listening = ($owners.Count -gt 0); owners = @($owners); error = $errorText }
+  return [ordered]@{ port = $Port; listening = $listening; owners = @($owners); error = $errorText }
 }
 
 function Wait-HttpHealth([string]$Url, [int]$TimeoutSeconds = 30, [string]$StartupReportPath = "") {

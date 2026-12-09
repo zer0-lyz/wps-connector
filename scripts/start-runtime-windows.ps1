@@ -136,12 +136,49 @@ function Invoke-HealthProbe([string]$Url, [string]$ExpectedName) {
   }
 }
 
+# Get-NetTCPConnection is a cold CIM query against MSFT_NetTCPConnection and costs
+# 1.5-5s per call on a loaded host; netstat.exe -ano answers the same question in
+# ~0.1s. The CIM query is kept only as a fallback for hosts without netstat.
+function Get-ListeningProcessIds([int]$Port) {
+  $pids = New-Object System.Collections.ArrayList
+  $diagnosticError = ""
+  $netstatAnswered = $false
+  try {
+    $pattern = ":{0}\s" -f $Port
+    foreach ($line in @(& netstat.exe -ano -p TCP 2>$null)) {
+      $netstatAnswered = $true
+      $text = ([string]$line).Trim()
+      if ($text -notmatch $pattern) { continue }
+      $columns = @($text -split "\s+")
+      if ($columns.Count -lt 5) { continue }
+      if ($columns[0] -ne "TCP" -or $columns[3] -ne "LISTENING") { continue }
+      $ownerPid = 0
+      if (-not [int]::TryParse($columns[4], [ref]$ownerPid)) { continue }
+      if ($ownerPid -le 0) { continue }
+      if (-not $pids.Contains($ownerPid)) { $null = $pids.Add($ownerPid) }
+    }
+  } catch { $diagnosticError = $_.Exception.Message }
+  if (-not $netstatAnswered) {
+    try {
+      foreach ($connection in @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop)) {
+        $ownerPid = [int]$connection.OwningProcess
+        if ($ownerPid -gt 0 -and -not $pids.Contains($ownerPid)) { $null = $pids.Add($ownerPid) }
+      }
+      $diagnosticError = ""
+    } catch { $diagnosticError = $_.Exception.Message }
+  }
+  return [ordered]@{ pids = @($pids); error = $diagnosticError }
+}
+
 function Get-PortDiagnostics([int]$Port) {
   $owners = New-Object System.Collections.ArrayList
   $diagnosticError = ""
+  $listening = $false
   try {
-    foreach ($connection in @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop)) {
-      $ownerPid = [int]$connection.OwningProcess
+    $found = Get-ListeningProcessIds -Port $Port
+    $diagnosticError = [string]$found.error
+    $listening = (@($found.pids).Count -gt 0)
+    foreach ($ownerPid in @($found.pids)) {
       $processInfo = Get-CimInstance Win32_Process -Filter ("ProcessId={0}" -f $ownerPid) -ErrorAction SilentlyContinue
       $null = $owners.Add([ordered]@{
         pid = $ownerPid
@@ -152,7 +189,7 @@ function Get-PortDiagnostics([int]$Port) {
   } catch {
     $diagnosticError = $_.Exception.Message
   }
-  return [ordered]@{ port = $Port; listening = (@($owners).Count -gt 0); owners = @($owners); error = $diagnosticError }
+  return [ordered]@{ port = $Port; listening = $listening; owners = @($owners); error = $diagnosticError }
 }
 
 function Stop-OwnedNodeProcess([System.Diagnostics.Process]$Process) {
